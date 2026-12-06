@@ -6,16 +6,21 @@
 
 import { clipTriangle } from './clipper';
 import {
+  frustumMatrix,
   lookAt,
   modelMatrix,
   multiply,
   perspective,
   transformPoint,
 } from './math';
+import type { EyeCamera } from './multiview';
 import type {
   ClipVertex,
   ClippedTriangle,
+  EyeViewResult,
   FrameResult,
+  MultiViewFrameResult,
+  PerspectiveCamera,
   RGB,
   SampleTrace,
   Scene,
@@ -187,8 +192,32 @@ function pieceBBoxPixel(p: ScreenPiece, size: number): [number, number, number, 
   return [px0, py0, px1, py1];
 }
 
-/** 变换 + 裁剪阶段，产出全部屏幕片段与逐面片段数 */
-function buildScreenPieces(scene: Scene): {
+/** 由相机构造视图、投影（支持 off-axis 非对称窗）与合并矩阵 */
+function matricesForCamera(camera: PerspectiveCamera): {
+  view: Float32Array;
+  proj: Float32Array;
+  viewProj: Float32Array;
+} {
+  const view = lookAt(camera.eye, camera.target, camera.up);
+  const proj = camera.frustum
+    ? frustumMatrix(
+        camera.frustum.left,
+        camera.frustum.right,
+        camera.frustum.bottom,
+        camera.frustum.top,
+        camera.near,
+        camera.far,
+      )
+    : perspective(camera.fovYDeg, camera.aspect, camera.near, camera.far);
+  return { view, proj, viewProj: multiply(proj, view) };
+}
+
+/** 变换 + 裁剪阶段，产出全部屏幕片段与逐面片段数（相机可显式传入，供逐眼渲染） */
+function buildScreenPiecesForCamera(
+  meshes: TriangleMesh[],
+  camera: PerspectiveCamera,
+  resolution: number,
+): {
   pieces: ScreenPiece[];
   piecesPerFace: Map<number, number>;
   faceMeshMap: Map<number, string>;
@@ -196,10 +225,7 @@ function buildScreenPieces(scene: Scene): {
   degenerateCount: number;
   backFaceCount: number;
 } {
-  const { camera, meshes, resolution } = scene;
-  const view = lookAt(camera.eye, camera.target, camera.up);
-  const proj = perspective(camera.fovYDeg, camera.aspect, camera.near, camera.far);
-  const viewProj = multiply(proj, view);
+  const { viewProj } = matricesForCamera(camera);
 
   const pieces: ScreenPiece[] = [];
   const piecesPerFace = new Map<number, number>();
@@ -275,6 +301,11 @@ function buildScreenPieces(scene: Scene): {
     }
   }
   return { pieces, piecesPerFace, faceMeshMap, clippedPieceCount, degenerateCount, backFaceCount };
+}
+
+/** 场景默认相机入口（单视图，保持原行为） */
+function buildScreenPieces(scene: Scene) {
+  return buildScreenPiecesForCamera(scene.meshes, scene.camera, scene.resolution);
 }
 
 interface Buffers {
@@ -561,6 +592,94 @@ export function renderFrame(scene: Scene, strategy: TraversalStrategy, frameId: 
 }
 
 /**
+ * 渲染一只眼的独立视图：独立的变换/裁剪、独立缓冲与独立片列表。
+ * 多视图台为每只眼各调用一次，眼之间不共享深度缓冲，也不共享裁剪后的片。
+ */
+export function renderEyeView(
+  meshes: TriangleMesh[],
+  camera: PerspectiveCamera,
+  resolution: number,
+  background: RGB,
+  strategy: TraversalStrategy,
+  frameId: number,
+  viewIndex: number,
+  keepPieces = true,
+): EyeViewResult {
+  const t0 = performance.now();
+  const size = resolution;
+  const built = buildScreenPiecesForCamera(meshes, camera, resolution);
+  const buf = createBuffers(size, background);
+  const counters =
+    strategy === 'direct-bbox'
+      ? rasterDirect(built.pieces, size, buf)
+      : rasterTiled(built.pieces, size, buf);
+  const t1 = performance.now();
+
+  const bufferBytes = buf.color.byteLength + buf.depth.byteLength + buf.face.byteLength;
+  const binBytes =
+    strategy === 'tiled-bin'
+      ? counters.binReferences * 4 + Math.ceil(size / TILE_SIZE) ** 2 * 16
+      : 0;
+
+  return {
+    frameId,
+    viewIndex,
+    eye: [...camera.eye],
+    strategy,
+    width: size,
+    height: size,
+    colorBuffer: buf.color,
+    depthBuffer: buf.depth,
+    faceIdBuffer: buf.face,
+    clippedPieceCount: built.clippedPieceCount,
+    degenerateCount: built.degenerateCount,
+    backFaceCount: built.backFaceCount,
+    depthWrites: counters.depthWrites,
+    candidateTests: counters.candidateTests,
+    binReferences: counters.binReferences,
+    residentBytes: bufferBytes + binBytes,
+    tileStats: [...counters.tileStats.values()],
+    piecesPerFace: built.piecesPerFace,
+    // 大场景纯性能路径可不驻留片列表；faceMeshMap 仍保留以支持面号→网格反查
+    pieces: keepPieces ? built.pieces : [],
+    faceMeshMap: built.faceMeshMap,
+    elapsedMs: t1 - t0,
+  };
+}
+
+/**
+ * 多视图一帧：逐眼调用 renderEyeView。
+ * 每眼独立做齐次裁剪、Z 仲裁与像素来源；模型矩阵由场景共用（同一份 mesh 定义），
+ * 但视图投影/裁剪/缓冲在眼之间完全独立，杜绝把单眼深度或片列表跨眼共享。
+ */
+export function renderMultiView(
+  scene: Scene,
+  eyes: EyeCamera[],
+  strategy: TraversalStrategy,
+  frameId: number,
+  options: { keepPieces?: boolean } = { keepPieces: true },
+): MultiViewFrameResult {
+  const t0 = performance.now();
+  const size = scene.resolution;
+  const keep = options.keepPieces !== false;
+  const results: EyeViewResult[] = eyes.map((ec) =>
+    renderEyeView(scene.meshes, ec.camera, size, scene.background, strategy, frameId, ec.viewIndex, keep),
+  );
+  const t1 = performance.now();
+  return {
+    frameId,
+    viewCount: eyes.length,
+    eyes: results,
+    eyeWidth: size,
+    eyeHeight: size,
+    elapsedMs: t1 - t0,
+    totalDepthWrites: results.reduce((s, r) => s + r.depthWrites, 0),
+    totalCandidateTests: results.reduce((s, r) => s + r.candidateTests, 0),
+    totalClippedPieces: results.reduce((s, r) => s + r.clippedPieceCount, 0),
+  };
+}
+
+/**
  * 像素检查器：对指定像素重放本帧全部候选片段，
  * 展开原面、裁剪片、边函数、λ、w 与胜出深度。
  */
@@ -611,6 +730,50 @@ export function inspectPixel(frame: RenderOutput, px: number, py: number): Sampl
     return a.faceId - b.faceId || a.clipPiece - b.clipPiece;
   });
   return traces;
+}
+
+/** 由胜出样本的面号、裁剪片号与屏幕重心 λ 反算该像素对应的世界坐标（透视校正插值世界位置） */
+export function reconstructWorldPoint(
+  scene: Scene,
+  eye: EyeViewResult,
+  faceId: number,
+  clipPiece: number,
+  lambda: [number, number, number],
+): [number, number, number] | null {
+  const meshId = eye.faceMeshMap.get(faceId);
+  if (!meshId) return null;
+  const mesh = scene.meshes.find((m) => m.id === meshId);
+  if (!mesh || !mesh.visible) return null;
+  const localFace = mesh.faceIds
+    ? mesh.faceIds.findIndex((fid) => fid === faceId)
+    : faceId;
+  if (localFace < 0) return null;
+  const i = [
+    mesh.indices[localFace * 3],
+    mesh.indices[localFace * 3 + 1],
+    mesh.indices[localFace * 3 + 2],
+  ];
+  const model = new Float32Array(mesh.modelMatrix);
+  // 模型顶点 -> 世界点
+  const world = i.map((vi) => {
+    const h = transformPoint(model, mesh.vertices[vi].pos);
+    return [h[0] / h[3], h[1] / h[3], h[2] / h[3]] as [number, number, number];
+  });
+  // 透视校正权重 λ/w，w 必须取自实际采样的那个裁剪片
+  const piece = eye.pieces.find((p) => p.faceId === faceId && p.clipPiece === clipPiece);
+  const w = piece
+    ? [piece.v[0].w, piece.v[1].w, piece.v[2].w]
+    : [1, 1, 1];
+  const weights = [lambda[0] / w[0], lambda[1] / w[1], lambda[2] / w[2]];
+  const denom = weights[0] + weights[1] + weights[2];
+  const out: [number, number, number] = [0, 0, 0];
+  for (let k = 0; k < 3; k++) {
+    const cw = weights[k] / denom;
+    out[0] += cw * world[k][0];
+    out[1] += cw * world[k][1];
+    out[2] += cw * world[k][2];
+  }
+  return out;
 }
 
 /** 供 UI 从平移/欧拉角/缩放构造模型矩阵的便捷导出 */

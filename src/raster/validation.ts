@@ -1,6 +1,15 @@
 // 浏览器内置验证：不依赖测试框架，在页面内一键复跑关键数值规则。
-import { renderFrame, inspectPixel } from './rasterizer';
+import { renderFrame, inspectPixel, renderMultiView } from './rasterizer';
 import { buildNearClipScene, buildOverlapScene, buildScatteredScene, rgb } from './scenes';
+import {
+  accountSharing,
+  buildEyeCameras,
+  buildMultiViewScene,
+  convergenceProbe,
+  defaultRig,
+  normalizedScreenX,
+  pointStatusAcrossEyes,
+} from './multiview';
 import type { Scene, TriangleMesh } from './types';
 import { identity } from './math';
 
@@ -105,6 +114,83 @@ export function runValidations(): ValidationCase[] {
       detail.push(`${base.meshes[0].name}: 测试 ${a.candidateTests} vs ${b.candidateTests}，分箱引用 ${b.binReferences}`);
     }
     check('两策略覆盖/深度逐像素一致，分箱减少失败测试', ok, detail.join('；'));
+  }
+
+  // 5) 平行轴多视图：会合平面、视差反号、逐眼独立与奇数中心眼
+  {
+    const rig = defaultRig(); // 两眼 e=-1/+1，d=4
+    const probe = convergenceProbe(rig);
+    check(
+      '多视图：z=-d 两眼归一横坐标相同',
+      probe.sameAtConvergence,
+      `ndcX 差=${(normalizedScreenX(rig, -1, 0, -4) - normalizedScreenX(rig, 1, 0, -4)).toExponential(2)}`,
+    );
+    check(
+      '多视图：z=-d/2 与 z=-2d 视差反号且远物量小',
+      probe.oppositeSign && probe.farSmaller,
+      `反号=${probe.oppositeSign} 远小=${probe.farSmaller}`,
+    );
+
+    const scene = buildMultiViewScene(rig);
+    const eyes = buildEyeCameras(rig);
+    const frame = renderMultiView(scene, eyes, 'direct-bbox', 1);
+    const independent =
+      frame.eyes[0].depthBuffer !== frame.eyes[1].depthBuffer &&
+      frame.eyes[0].faceIdBuffer !== frame.eyes[1].faceIdBuffer &&
+      frame.eyes[0].pieces !== frame.eyes[1].pieces;
+    let diffPixels = 0;
+    for (let i = 0; i < frame.eyes[0].faceIdBuffer.length; i++) {
+      if (frame.eyes[0].faceIdBuffer[i] !== frame.eyes[1].faceIdBuffer[i]) diffPixels++;
+    }
+    check(
+      '多视图：两眼缓冲/片列表独立且存在新露/遮挡差异',
+      independent && diffPixels > 0,
+      `独立=${independent} 面号差异像素=${diffPixels}`,
+    );
+    const nearPieces = frame.eyes.map((r) => r.piecesPerFace.get(1000) ?? 0);
+    check(
+      '多视图：跨近面三角逐眼裁成多片且面号恒为 1000',
+      nearPieces.every((c) => c >= 2) && frame.eyes.every((r) => r.depthWrites > 0),
+      `各眼片数=[${nearPieces.join(',')}]`,
+    );
+
+    // 奇数眼数：中心眼 e=0 且为对称视锥
+    const rig3 = { ...rig, viewCount: 3 };
+    const eyes3 = buildEyeCameras(rig3);
+    const frame3 = renderMultiView(buildMultiViewScene(rig3), eyes3, 'direct-bbox', 2);
+    const centerSymmetric = eyes3[1].eye[0] === 0 && Math.abs(eyes3[1].projectionMatrix[8]) < 1e-9;
+    check(
+      '多视图：3 眼有正中眼 e=0 且其视锥对称，三眼均独立渲染',
+      centerSymmetric && frame3.eyes.length === 3,
+      `中心眼 m8=${eyes3[1].projectionMatrix[8].toExponential(2)}`,
+    );
+
+    // 32 眼可运行（题目上限）
+    const rig32 = { ...rig, viewCount: 32 };
+    const eyes32 = buildEyeCameras(rig32);
+    const frame32 = renderMultiView(buildMultiViewScene(rig32), eyes32, 'direct-bbox', 3);
+    check(
+      '多视图：32 眼全部独立出图',
+      frame32.eyes.length === 32 && frame32.eyes.every((r) => r.width === scene.resolution),
+      `总裁剪片=${frame32.totalClippedPieces} 总写深度=${frame32.totalDepthWrites}`,
+    );
+
+    // 同一世界点跨眼状态只读判定
+    const statuses = pointStatusAcrossEyes(frame.eyes, eyes, [-0.4, -1.6, -rig.convergenceDistance * 1.25]);
+    check(
+      '多视图：同世界点跨眼状态可判可见/遮挡/出屏',
+      statuses.length === 2 && statuses.every((s) => ['visible', 'occluded', 'offscreen'].includes(s.status)),
+      `状态=[${statuses.map((s) => s.status).join(',')}]`,
+    );
+
+    // 记账
+    const acc = accountSharing(100000, 32);
+    check(
+      '多视图：十万顶点 32 眼记账正确',
+      acc.perViewRecompute.modelTransforms === 3_200_000 &&
+        acc.materializedWorld.worldArrayBytes === 1_600_000,
+      `逐视图模型乘法=${acc.perViewRecompute.modelTransforms} 世界数组=${acc.materializedWorld.worldArrayBytes}B`,
+    );
   }
 
   return out;

@@ -96,6 +96,30 @@ export function perspective(fovYDeg: number, aspect: number, n: number, f: numbe
   return m;
 }
 
+/**
+ * 非对称视锥（off-axis）透视投影：相机空间近面窗 [l,r]×[b,t]，0 < n < f。
+ * 是 perspective() 的一般形式：窗心不在光轴上时 m[8]/m[9] 非零，
+ * 平行轴多视图台用它实现“近面水平窗随眼平移 -n·e/d”，相机本身仍朝 -Z、无旋转。
+ * 裁剪空间约定与 perspective() 完全一致，可直接送入同一套六面裁剪。
+ */
+export function frustumMatrix(l: number, r: number, b: number, t: number, n: number, f: number): Mat4 {
+  if (!(n > 0 && f > n)) {
+    throw new Error(`视锥参数非法：要求 0 < near < far，当前 near=${n}, far=${f}`);
+  }
+  if (!(r > l && t > b)) {
+    throw new Error(`视锥窗非法：要求 r>l 且 t>b，当前 l=${l}, r=${r}, b=${b}, t=${t}`);
+  }
+  const m = new Float32Array(16);
+  m[0] = (2 * n) / (r - l);
+  m[5] = (2 * n) / (t - b);
+  m[8] = (r + l) / (r - l);
+  m[9] = (t + b) / (t - b);
+  m[10] = (f + n) / (n - f);
+  m[11] = -1;
+  m[14] = (2 * f * n) / (n - f);
+  return m;
+}
+
 /** 平移 × 旋转（欧拉角，弧度，XYZ 顺序）× 缩放 合成的模型矩阵 */
 export function modelMatrix(
   translation: Vec3,
@@ -131,6 +155,43 @@ export function modelMatrix(
 
 export function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
+}
+
+/** 通用 4×4 逆矩阵（列主序）；奇异时抛错。供世界点反投影使用。 */
+export function invertMat4(a: Mat4): Mat4 {
+  // 转行主序后高斯-约当消元，再转回列主序
+  const m: number[][] = Array.from({ length: 4 }, (_, row) =>
+    Array.from({ length: 4 }, (_, col) => a[col * 4 + row]),
+  );
+  const inv: number[][] = Array.from({ length: 4 }, () => [0, 0, 0, 0]);
+  for (let i = 0; i < 4; i++) inv[i][i] = 1;
+  for (let col = 0; col < 4; col++) {
+    let pivot = col;
+    for (let r = col + 1; r < 4; r++) if (Math.abs(m[r][col]) > Math.abs(m[pivot][col])) pivot = r;
+    if (Math.abs(m[pivot][col]) < 1e-12) throw new Error('矩阵奇异，无法求逆');
+    if (pivot !== col) {
+      [m[col], m[pivot]] = [m[pivot], m[col]];
+      [inv[col], inv[pivot]] = [inv[pivot], inv[col]];
+    }
+    const piv = m[col][col];
+    for (let k = 0; k < 4; k++) {
+      m[col][k] /= piv;
+      inv[col][k] /= piv;
+    }
+    for (let r = 0; r < 4; r++) {
+      if (r === col) continue;
+      const factor = m[r][col];
+      for (let k = 0; k < 4; k++) {
+        m[r][k] -= factor * m[col][k];
+        inv[r][k] -= factor * inv[col][k];
+      }
+    }
+  }
+  const out = new Float32Array(16);
+  for (let row = 0; row < 4; row++) {
+    for (let c = 0; c < 4; c++) out[c * 4 + row] = inv[row][c];
+  }
+  return out;
 }
 
 export function lerp(a: number, b: number, t: number): number {

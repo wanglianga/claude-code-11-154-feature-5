@@ -47,6 +47,12 @@ export interface PerspectiveCamera {
   /** 近/远平面，要求 0 < n < f */
   near: number;
   far: number;
+  /**
+   * 可选非对称近面窗（相机空间，平行轴多视图台使用）。
+   * 给出后渲染器改用 off-axis 投影 frustumMatrix(l,r,b,t,near,far)；
+   * 缺省为对称 perspective(fovYDeg, aspect, near, far)。
+   */
+  frustum?: { left: number; right: number; bottom: number; top: number };
 }
 
 export interface Scene {
@@ -151,6 +157,52 @@ export interface FrameResult {
   piecesPerFace: Map<number, number>;
   /** 渲染耗时（毫秒，performance.now 差值） */
   elapsedMs: number;
+}
+
+/** 单只眼的一次独立渲染产物（独立缓冲、独立裁剪片，绝不与其他眼共享） */
+export interface EyeViewResult {
+  frameId: number;
+  viewIndex: number;
+  eye: [number, number, number];
+  strategy: TraversalStrategy;
+  width: number;
+  height: number;
+  /** 该眼专属线性 RGB 缓冲 */
+  colorBuffer: Float32Array;
+  /** 该眼专属深度缓冲 [0,1] */
+  depthBuffer: Float32Array;
+  /** 该眼专属胜出面号，-1 为背景 */
+  faceIdBuffer: Int32Array;
+  /** 该眼专属裁剪屏幕片（不与别的眼共享片列表） */
+  clippedPieceCount: number;
+  degenerateCount: number;
+  backFaceCount: number;
+  depthWrites: number;
+  candidateTests: number;
+  binReferences: number;
+  residentBytes: number;
+  tileStats: TileStats[];
+  piecesPerFace: Map<number, number>;
+  /** 该眼的全部屏幕片段，供像素检查器在对应眼内重放 */
+  pieces: import('./rasterizer').ScreenPiece[];
+  faceMeshMap: Map<number, string>;
+  elapsedMs: number;
+}
+
+/** 多视图一帧：N 只眼各自独立的渲染结果 + 整帧汇总 */
+export interface MultiViewFrameResult {
+  frameId: number;
+  viewCount: number;
+  /** 每只眼一个独立结果（顺序即视图号 0..N-1） */
+  eyes: EyeViewResult[];
+  /** 单眼分辨率（所有眼相同） */
+  eyeWidth: number;
+  eyeHeight: number;
+  /** 整帧总耗时与逐眼耗时 */
+  elapsedMs: number;
+  totalDepthWrites: number;
+  totalCandidateTests: number;
+  totalClippedPieces: number;
 }
 
 /** IndexedDB 持久化的保存包 */

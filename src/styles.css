@@ -133,3 +133,13 @@ input[type="number"] { width: 100%; }
 @media (max-width: 1100px) {
   .main { grid-template-columns: 1fr; }
 }
+
+.mode-switch { display: inline-flex; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; }
+.mode-switch .chip { border: none; border-radius: 0; }
+.reuse-rules { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.reuse-rules .trace-card { padding: 7px 9px; }
+.mv-visible td { color: var(--ok); }
+.mv-occluded td { color: var(--warn); }
+.mv-offscreen td { color: var(--muted); }
+.mv-occluded td:first-child, .mv-offscreen td:first-child, .mv-visible td:first-child { color: var(--text); }
+.canvas-box canvas.quilt { aspect-ratio: auto; height: auto; max-width: 100%; }
